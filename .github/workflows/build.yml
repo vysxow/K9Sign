@@ -1,0 +1,50 @@
+name: Build IPA
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache OpenSSL
+        id: ossl
+        uses: actions/cache@v4
+        with: {path: openssl, key: openssl-3.0.15-ios-arm64}
+
+      - name: Build OpenSSL (iOS arm64)
+        if: steps.ossl.outputs.cache-hit != 'true'
+        run: |
+          curl -L https://github.com/openssl/openssl/releases/download/openssl-3.0.15/openssl-3.0.15.tar.gz | tar xz
+          cd openssl-3.0.15
+          ./Configure ios64-xcrun no-shared no-tests no-apps no-dso no-ui-console -mios-version-min=16.0 --prefix=$GITHUB_WORKSPACE/openssl
+          make -j$(sysctl -n hw.ncpu) build_libs
+          make install_dev
+
+      - name: Fetch zsign
+        run: |
+          git clone --depth 1 https://github.com/zhlynn/zsign zsign-src
+          mkdir zsign && cp -R zsign-src/src/* zsign/
+          grep -rl "int main" zsign | xargs rm -f
+
+      - run: brew install xcodegen && xcodegen
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project K9Sign.xcodeproj -scheme K9Sign -configuration Release -sdk iphoneos \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
+            GCC_PREPROCESSOR_DEFINITIONS='$(inherited) K9_HAS_ZSIGN=1' \
+            HEADER_SEARCH_PATHS="$GITHUB_WORKSPACE/zsign $GITHUB_WORKSPACE/zsign/common $GITHUB_WORKSPACE/openssl/include" \
+            LIBRARY_SEARCH_PATHS="$GITHUB_WORKSPACE/openssl/lib" \
+            OTHER_LDFLAGS='-lssl -lcrypto' 2>&1 | tee build.log
+
+      - name: Package IPA
+        run: |
+          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/K9Sign.app Payload/
+          zip -qr K9Sign.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with: {name: K9Sign-ipa, path: K9Sign.ipa}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: build-log, path: build.log}
